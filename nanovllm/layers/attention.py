@@ -3,8 +3,30 @@ from torch import nn
 import triton
 import triton.language as tl
 
-from flash_attn import flash_attn_varlen_func, flash_attn_with_kvcache
 from nanovllm.utils.context import get_context
+
+try:
+    from flash_attn import flash_attn_varlen_func, flash_attn_with_kvcache
+except ImportError:
+    from torch.nn.attention.varlen import varlen_attn
+
+    def flash_attn_varlen_func(q, k, v, max_seqlen_q, cu_seqlens_q, max_seqlen_k, cu_seqlens_k,
+                               softmax_scale, causal, block_table):
+        seqused_k = cu_seqlens_k[1:] - cu_seqlens_k[:-1] if block_table is not None else None
+        return varlen_attn(q, k, v, cu_seqlens_q, cu_seqlens_k, max_seqlen_q, max_seqlen_k,
+                           scale=softmax_scale, window_size=(-1, 0) if causal else (-1, -1),
+                           enable_gqa=True, seqused_k=seqused_k, block_table=block_table,
+                           num_splits=1)    # split-kv returns nan with a paged causal mask
+
+    def flash_attn_with_kvcache(q, k_cache, v_cache, cache_seqlens, block_table, softmax_scale, causal):
+        q = q.squeeze(1)
+        cu_seqlens = torch.arange(q.size(0) + 1, dtype=torch.int32, device=q.device)
+        max_seqlen_k = block_table.size(1) * k_cache.size(1)
+        # every query is the last token of its sequence, so the causal mask is a no-op
+        o = varlen_attn(q, k_cache, v_cache, cu_seqlens, cu_seqlens, 1, max_seqlen_k,
+                        scale=softmax_scale, enable_gqa=True, seqused_k=cache_seqlens,
+                        block_table=block_table)
+        return o.unsqueeze(1)
 
 
 @triton.jit
