@@ -5,12 +5,12 @@ import torch
 @dataclass(slots=True)
 class Context:
     is_prefill: bool = False
-    cu_seqlens_q: torch.Tensor | None = None
-    cu_seqlens_k: torch.Tensor | None = None
-    max_seqlen_q: int = 0
-    max_seqlen_k: int = 0
-    slot_mapping: torch.Tensor | None = None
-    context_lens: torch.Tensor | None = None
+    cu_seqlens_q: torch.Tensor | None = None  # 每个序列 Q 长度的前缀和
+    cu_seqlens_k: torch.Tensor | None = None  # 每个序列 K 长度的前缀和
+    max_seqlen_q: int = 0  # 本批次单条序列的最大 Query 长度
+    max_seqlen_k: int = 0  # 本批次单条序列的最大 Key 长度
+    slot_mapping: torch.Tensor | None = None  # 每个待计算 token 对应的物理 KV Cache 槽位
+    context_lens: torch.Tensor | None = None  # 每个序列当前总长度
     block_tables: torch.Tensor | None = None
 
 _CONTEXT = Context()

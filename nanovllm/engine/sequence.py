@@ -18,14 +18,14 @@ class Sequence:
     def __init__(self, token_ids: list[int], sampling_params = SamplingParams()):
         self.seq_id = next(Sequence.counter)
         self.status = SequenceStatus.WAITING
-        self.token_ids = copy(token_ids)
+        self.token_ids = copy(token_ids)  # 提示词 + 之后生成的 token
         self.last_token = token_ids[-1]
         self.num_tokens = len(self.token_ids)
         self.num_prompt_tokens = len(token_ids)
-        self.num_cached_tokens = 0
-        self.num_scheduled_tokens = 0
+        self.num_cached_tokens = 0  # 已经算好、存进 KV Cache 的 token 数
+        self.num_scheduled_tokens = 0  # 本轮准备计算的 token 数
         self.is_prefill = True
-        self.block_table = []
+        self.block_table = []  # 保存 block_id 列表
         self.temperature = sampling_params.temperature
         self.max_tokens = sampling_params.max_tokens
         self.ignore_eos = sampling_params.ignore_eos
@@ -69,11 +69,11 @@ class Sequence:
         self.last_token = token_id
         self.num_tokens += 1
 
-    def __getstate__(self):
+    def __getstate__(self):  # 用于多进程 pickle 序列化
         last_state = self.last_token if not self.is_prefill else self.token_ids
         return (self.num_tokens, self.num_prompt_tokens, self.num_cached_tokens, self.num_scheduled_tokens, self.block_table, last_state)
 
-    def __setstate__(self, state):
+    def __setstate__(self, state):  # 用于多进程 pickle 反序列化
         self.num_tokens, self.num_prompt_tokens, self.num_cached_tokens, self.num_scheduled_tokens, self.block_table, last_state = state
         if isinstance(last_state, list):
             self.token_ids = last_state

@@ -23,16 +23,16 @@ class ModelRunner:
         self.rank = rank
         self.event = event
 
-        dist.init_process_group("nccl", "tcp://localhost:2333", world_size=self.world_size, rank=rank)
-        torch.cuda.set_device(rank)
+        dist.init_process_group("nccl", "tcp://localhost:2333", world_size=self.world_size, rank=rank)  # 初始化分布式通信
+        torch.cuda.set_device(rank)  # 将当前进程的默认 CUDA 设备设为 rank 对应的 GPU
         default_dtype = torch.get_default_dtype()
         torch.set_default_dtype(hf_config.dtype)
         torch.set_default_device("cuda")
-        self.model = Qwen3ForCausalLM(hf_config)
+        self.model = Qwen3ForCausalLM(hf_config)  # 创建模型结构
         load_model(self.model, config.model)
         self.sampler = Sampler()
-        self.warmup_model()
-        self.allocate_kv_cache()
+        self.warmup_model()  # 预热，计算峰值显存
+        self.allocate_kv_cache()  # 按显存利用率预算分配 KV Cache
         if not self.enforce_eager:
             self.capture_cudagraph()
         torch.set_default_device("cpu")
@@ -112,7 +112,7 @@ class ModelRunner:
         block_bytes = 2 * hf_config.num_hidden_layers * self.block_size * num_kv_heads * head_dim * hf_config.dtype.itemsize
         config.num_kvcache_blocks = int(total * config.gpu_memory_utilization - used - peak + current) // block_bytes
         assert config.num_kvcache_blocks > 0
-        self.kv_cache = torch.empty(2, hf_config.num_hidden_layers, config.num_kvcache_blocks, self.block_size, num_kv_heads, head_dim)
+        self.kv_cache = torch.empty(2, hf_config.num_hidden_layers, config.num_kvcache_blocks, self.block_size, num_kv_heads, head_dim)  # config.num_kvcache_blocks 这一维对应 BlockManager 里的 block_id
         layer_id = 0
         for module in self.model.modules():
             if hasattr(module, "k_cache") and hasattr(module, "v_cache"):
@@ -129,8 +129,8 @@ class ModelRunner:
     def prepare_prefill(self, seqs: list[Sequence]):
         input_ids = []
         positions = []
-        cu_seqlens_q = [0]
-        cu_seqlens_k = [0]
+        cu_seqlens_q = [0]  # 每条序列 Query 在展平 tensor 中的边界
+        cu_seqlens_k = [0]  # 每条序列完整 KV 上下文的边界
         max_seqlen_q = 0
         max_seqlen_k = 0
         slot_mapping = []
@@ -144,24 +144,24 @@ class ModelRunner:
             positions.extend(range(start, end))
             cu_seqlens_q.append(cu_seqlens_q[-1] + seqlen_q)
             cu_seqlens_k.append(cu_seqlens_k[-1] + seqlen_k)
-            max_seqlen_q = max(seqlen_q, max_seqlen_q)
-            max_seqlen_k = max(seqlen_k, max_seqlen_k)
+            max_seqlen_q = max(seqlen_q, max_seqlen_q)  # 本批次单条序列的最大 Query 长度
+            max_seqlen_k = max(seqlen_k, max_seqlen_k)  # 本批次单条序列的最大 Key 长度
             if not seq.block_table:    # warmup
                 continue
             start_block = start // self.block_size
             end_block = (end + self.block_size - 1) // self.block_size
             for i in range(start_block, end_block):
-                slot_start = seq.block_table[i] * self.block_size
-                if i == start_block:
+                slot_start = seq.block_table[i] * self.block_size  # physical_block_id * block_size
+                if i == start_block:  # 第一个块
                     slot_start += start % self.block_size
-                if i != end_block - 1:
+                if i != end_block - 1:  # 非最后一个块，写到当前物理块末尾
                     slot_end = seq.block_table[i] * self.block_size + self.block_size
-                else:
+                else:  # 最后一个块
                     slot_end = seq.block_table[i] * self.block_size + end - i * self.block_size
                 slot_mapping.extend(range(slot_start, slot_end))
-        if cu_seqlens_k[-1] > cu_seqlens_q[-1]:    # prefix cache
+        if cu_seqlens_k[-1] > cu_seqlens_q[-1]:  # 存在已缓存前缀，包括 Prefix Cache 或前一 Prefill chunk
             block_tables = self.prepare_block_tables(seqs)
-        input_ids = torch.tensor(input_ids, dtype=torch.int64, pin_memory=True).cuda(non_blocking=True)
+        input_ids = torch.tensor(input_ids, dtype=torch.int64, pin_memory=True).cuda(non_blocking=True)  # 锁页内存 + 异步拷贝
         positions = torch.tensor(positions, dtype=torch.int64, pin_memory=True).cuda(non_blocking=True)
         cu_seqlens_q = torch.tensor(cu_seqlens_q, dtype=torch.int32, pin_memory=True).cuda(non_blocking=True)
         cu_seqlens_k = torch.tensor(cu_seqlens_k, dtype=torch.int32, pin_memory=True).cuda(non_blocking=True)
@@ -195,8 +195,8 @@ class ModelRunner:
     @torch.inference_mode()
     def run_model(self, input_ids: torch.Tensor, positions: torch.Tensor, is_prefill: bool):
         if is_prefill or self.enforce_eager or input_ids.size(0) > 512:
-            return self.model.compute_logits(self.model(input_ids, positions))
-        else:
+            return self.model.compute_logits(self.model(input_ids, positions))  # 先通过 forward 计算 hidden_states，再经 LM Head 得到 logits
+        else:  # 满足 batch size 限制的 Decode 使用 CUDA Graph
             bs = input_ids.size(0)
             context = get_context()
             graph = self.graphs[next(x for x in self.graph_bs if x >= bs)]

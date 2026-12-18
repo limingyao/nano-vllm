@@ -22,7 +22,7 @@ class Scheduler:
     def add(self, seq: Sequence):
         self.waiting.append(seq)
 
-    def schedule(self) -> tuple[list[Sequence], bool]:
+    def schedule(self) -> tuple[list[Sequence], bool]:  # 每轮优先调度 Prefill；没有可调度 Prefill 时才进行 Decode
         scheduled_seqs = []
         num_batched_tokens = 0
 
@@ -33,7 +33,7 @@ class Scheduler:
             if remaining == 0:
                 break
             if not seq.block_table:
-                num_cached_blocks = self.block_manager.can_allocate(seq)
+                num_cached_blocks = self.block_manager.can_allocate(seq)  # 命中的完整前缀缓存块数，-1 表示容量不足
                 if num_cached_blocks == -1:
                     break
                 num_tokens = seq.num_tokens - num_cached_blocks * self.block_size
@@ -43,11 +43,11 @@ class Scheduler:
                 break
             if not seq.block_table:
                 self.block_manager.allocate(seq, num_cached_blocks)
-            seq.num_scheduled_tokens = min(num_tokens, remaining)
+            seq.num_scheduled_tokens = min(num_tokens, remaining)  # 限制本轮 Prefill token 数，无法全部容纳时形成 Chunked Prefill
             num_batched_tokens += seq.num_scheduled_tokens
             if seq.num_cached_tokens + seq.num_scheduled_tokens == seq.num_tokens:
                 seq.status = SequenceStatus.RUNNING
-                self.waiting.popleft()
+                self.waiting.popleft()  # pop first seq
                 self.running.append(seq)
             scheduled_seqs.append(seq)
 
@@ -56,37 +56,37 @@ class Scheduler:
 
         # decode
         while self.running and len(scheduled_seqs) < self.max_num_seqs:
-            seq = self.running.popleft()
-            while not self.block_manager.can_append(seq):
+            seq = self.running.popleft()  # pop first seq
+            while not self.block_manager.can_append(seq):  # 检查待计算 token 是否已有 KV 槽位，需要新块时检查空闲块
                 if self.running:
-                    self.preempt(self.running.pop())
+                    self.preempt(self.running.pop())  # 抢占队尾运行中的
                 else:
-                    self.preempt(seq)
+                    self.preempt(seq)  # 抢占自己
                     break
             else:
                 seq.num_scheduled_tokens = 1
                 seq.is_prefill = False
                 self.block_manager.may_append(seq)
                 scheduled_seqs.append(seq)
-        assert scheduled_seqs
-        self.running.extendleft(reversed(scheduled_seqs))
+        assert scheduled_seqs  # Decode 阶段必须至少成功调度一个 Sequence
+        self.running.extendleft(reversed(scheduled_seqs))  # 把本轮取出来的按原顺序放回
         return scheduled_seqs, False
 
-    def preempt(self, seq: Sequence):
+    def preempt(self, seq: Sequence):  # 抢占
         seq.status = SequenceStatus.WAITING
         seq.is_prefill = True
         self.block_manager.deallocate(seq)
-        self.waiting.appendleft(seq)
+        self.waiting.appendleft(seq)  # 插回 waiting 的队头
 
     def postprocess(self, seqs: list[Sequence], token_ids: list[int], is_prefill: bool):
         for seq, token_id in zip(seqs, token_ids):
-            self.block_manager.hash_blocks(seq)
+            self.block_manager.hash_blocks(seq)  # 将本轮新填满的完整块登记到 Prefix Cache
             seq.num_cached_tokens += seq.num_scheduled_tokens
             seq.num_scheduled_tokens = 0
-            if is_prefill and seq.num_cached_tokens < seq.num_tokens:
+            if is_prefill and seq.num_cached_tokens < seq.num_tokens:  # Chunked Prefill 尚未覆盖完整序列，本轮候选 token 无效
                 continue
             seq.append_token(token_id)
-            if (not seq.ignore_eos and token_id == self.eos) or seq.num_completion_tokens == seq.max_tokens:
+            if (not seq.ignore_eos and token_id == self.eos) or seq.num_completion_tokens == seq.max_tokens:  # 遇到 EOS 或者长度达到 max_tokens
                 seq.status = SequenceStatus.FINISHED
                 self.block_manager.deallocate(seq)
                 self.running.remove(seq)
